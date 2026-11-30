@@ -68,6 +68,7 @@ Main features:
 - Fields parsed with the same definitions as the Simutrans loader and shown with field names
 - Image nodes shown as images
 - Warnings for unknown nodes and data that could not be fully parsed
+- Large paks bundling tens of thousands of addons (over 1 GB) open quickly, since only the parts needed for the opened nodes are read
 
 ### Controls
 

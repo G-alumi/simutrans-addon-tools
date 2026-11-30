@@ -1,6 +1,7 @@
 // @ts-check
 // pakビュワーの画面側スクリプト(mock/pak-viewer/index.html を元にしたもの)
-// - ノードの木は拡張機能から受け取る。画像のピクセルは大きいので、表示やコピーで必要になったときに要求する
+// - 大きいpakでも軽いように、ノードの子と中身はツリーで開いたり選んだりしたときに拡張機能に要求する
+//   画像のピクセルも、表示やコピーで必要になったときに要求する
 // - 左のツリーで選んだノードの「自分のプロパティ + 画像 + 直下の子の一覧」を右に出す
 
 // @ts-ignore acquireVsCodeApi はWebviewで用意される
@@ -12,8 +13,10 @@ const TRANSPARENT_COLOR = 0xE7FFFF;
 const IMAGE_CACHE_SIZE = 500;
 
 /**
- * @typedef {{ id: number, badge: string, label: string, fields: [string, string, string][], note?: string,
- *   image?: { width: number, height: number }, children: ViewNode[], parent?: ViewNode | null }} ViewNode
+ * @typedef {{ fields: [string, string, string][], note?: string }} Detail
+ * @typedef {{ id: number, badge: string, label: string, childCount: number, value?: string,
+ *   image?: { width: number, height: number }, parent: ViewNode | null,
+ *   detail?: Detail, children?: ViewNode[] }} ViewNode 中身と子は、届くまで undefined
  * @typedef {{ width: number, height: number, rgba: Uint8ClampedArray }} Img
  */
 
@@ -40,7 +43,10 @@ window.addEventListener('message', (event) => {
   switch (msg.type) {
     case 'load':
       showMessage('');
-      setTree(msg.tree);
+      setRoot(msg.root);
+      break;
+    case 'nodes':
+      receiveNodes(msg.nodes);
       break;
     case 'error':
       showMessage(`${L10N.openFailed}\n${msg.message}`);
@@ -56,25 +62,61 @@ function showMessage(text) {
   messageEl.classList.toggle('show', text !== '');
 }
 
-/** @param {ViewNode} tree */
-function setTree(tree) {
-  root = tree;
-  byId = [];
-  (function link(node, parent) {
-    node.parent = parent;
-    byId[node.id] = node;
-    node.children.forEach((c) => link(c, node));
-  })(tree, null);
+/** 開いたときに残しておいた状態(開いていたノードと選択)。それらの中身が届くまで持っておく
+ * @type {{ expanded: number[], current: number } | null} */
+let restoring = null;
+
+function setRoot(item) {
+  root = { ...item, parent: null };
+  byId = [root];
+  requested.clear();
   imageCache.clear();
 
   // タブを切り替えて画面が作り直されても、開いていたノードと選択を残す
   const saved = vscode.getState() || {};
-  expanded = new Set((saved.expanded || [root.id]).filter((id) => byId[id]));
-  current = byId[saved.current] || root;
   zoom = saved.zoom || zoom;
+  restoring = { expanded: saved.expanded || [root.id], current: saved.current ?? root.id };
+  expanded = new Set();
+  current = root;
+  // 番号の小さい順(親が先)に届くので、開いていたノードの子もつながる
+  requestNodes([...new Set([root.id, ...restoring.expanded, restoring.current])].sort((a, b) => a - b));
   renderTree();
   renderDetail();
   focusTreeItem();
+}
+
+/** 中身を要求済みのノード @type {Set<number>} */
+const requested = new Set();
+
+/** @param {number[]} ids */
+function requestNodes(ids) {
+  const need = ids.filter((id) => !requested.has(id));
+  if (need.length === 0) { return; }
+  need.forEach((id) => requested.add(id));
+  vscode.postMessage({ type: 'getNodes', ids: need });
+}
+
+function receiveNodes(nodes) {
+  for (const { id, fields, note, image, children } of nodes) {
+    const node = byId[id];
+    if (!node || node.detail) { continue; }   // 親がまだ無い(残しておいた状態の、閉じたノードの下のもの)か、届き済み
+    node.detail = { fields, note };
+    node.image = image;
+    node.children = children.map((c) => (byId[c.id] = { ...c, parent: node }));
+  }
+  if (restoring) {
+    const saved = restoring;
+    restoring = null;
+    expanded = new Set(saved.expanded.filter((id) => byId[id]?.children));
+    current = byId[saved.current] || root;
+    renderTree();
+    renderDetail();
+    focusTreeItem();
+    saveState();
+    return;
+  }
+  renderTree();
+  if (nodes.some((n) => n.id === current.id)) { renderDetail(); }
 }
 
 function saveState() {
@@ -131,15 +173,43 @@ function visibleNodes() {
   const out = [];
   (function walk(n, level) {
     out.push({ node: n, level });
-    if (expanded.has(n.id)) { n.children.forEach((c) => walk(c, level + 1)); }
+    if (expanded.has(n.id) && n.children) { n.children.forEach((c) => walk(c, level + 1)); }
   })(/** @type {ViewNode} */ (root), 1);
   return out;
 }
 
+// 大きいpakでは数万行になるので、見えている範囲の行だけを作る。上下の見えない分は余白にする
+const treePaneEl = /** @type {HTMLElement} */ (document.getElementById('tree-pane'));
+/** .treeitem の高さと、#tree の上下の余白(viewer.css と合わせる) */
+const ROW_HEIGHT = 22;
+const TREE_PADDING = 4;
+/** 見える範囲の外にも作っておく行の数 */
+const ROW_MARGIN = 20;
+/** 開いているノードをたどった行の並び @type {{ node: ViewNode, level: number }[]} */
+let rows = [];
+
+/** 開き閉じや子が届いたときに、行の並びを作り直す */
 function renderTree() {
+  rows = visibleNodes();
+  drawRows();
+}
+
+let drawPending = false;
+treePaneEl.addEventListener('scroll', () => {
+  if (drawPending) { return; }
+  drawPending = true;
+  requestAnimationFrame(() => { drawPending = false; drawRows(); });
+});
+
+function drawRows() {
   const hadFocus = treeEl.contains(document.activeElement);
+  const top = treePaneEl.scrollTop - TREE_PADDING;
+  const first = Math.max(0, Math.floor(top / ROW_HEIGHT) - ROW_MARGIN);
+  const last = Math.min(rows.length, Math.ceil((top + treePaneEl.clientHeight) / ROW_HEIGHT) + ROW_MARGIN);
+  treeEl.style.paddingTop = `${TREE_PADDING + first * ROW_HEIGHT}px`;
+  treeEl.style.paddingBottom = `${TREE_PADDING + (rows.length - last) * ROW_HEIGHT}px`;
   const fragment = document.createDocumentFragment();
-  for (const { node, level } of visibleNodes()) {
+  for (const { node, level } of rows.slice(first, last)) {
     const el = document.createElement('div');
     el.className = 'treeitem';
     el.id = 'tree-' + node.id;
@@ -152,7 +222,7 @@ function renderTree() {
     el.style.paddingLeft = `${(level - 1) * 14 + 4}px`;
     const tw = document.createElement('span');
     tw.className = 'twisty';
-    if (node.children.length) {
+    if (node.childCount) {
       el.setAttribute('aria-expanded', String(expanded.has(node.id)));
       tw.textContent = expanded.has(node.id) ? '▼' : '▶';
     }
@@ -162,7 +232,13 @@ function renderTree() {
     fragment.appendChild(el);
   }
   treeEl.replaceChildren(fragment);
-  if (hadFocus) { focusTreeItem(); }
+  // 選択中の行が作られていないときは、Tab でツリー自体に止まれるようにする
+  treeEl.tabIndex = treeItem(current) ? -1 : 0;
+  if (hadFocus) {
+    // 選択中の行が見える範囲の外に出ても、キー操作を受けられるようにツリー自体にフォーカスを残す
+    const el = treeItem(current);
+    if (el) { el.focus({ preventScroll: true }); } else { treeEl.focus({ preventScroll: true }); }
+  }
 }
 
 function makeBadge(text) {
@@ -176,9 +252,19 @@ function treeItem(node) {
   return document.getElementById('tree-' + node.id);
 }
 
+/** 選択中の行が見えるようにスクロールして、フォーカスを移す */
 function focusTreeItem() {
-  const el = treeItem(current);
-  if (el) { el.focus(); el.scrollIntoView({ block: 'nearest' }); }
+  const i = rows.findIndex((r) => r.node === current);
+  if (i >= 0) {
+    const y = TREE_PADDING + i * ROW_HEIGHT;
+    if (y < treePaneEl.scrollTop) {
+      treePaneEl.scrollTop = y;
+    } else if (y + ROW_HEIGHT > treePaneEl.scrollTop + treePaneEl.clientHeight) {
+      treePaneEl.scrollTop = y + ROW_HEIGHT - treePaneEl.clientHeight;
+    }
+  }
+  drawRows();
+  treeItem(current)?.focus({ preventScroll: true });
 }
 
 /** 選択を移す。大きいpakでも軽いように、ツリーは作り直さず選択の表示だけ変える */
@@ -194,8 +280,9 @@ function select(node, focus = true) {
 }
 
 function toggle(node) {
-  if (!node.children.length) { return; }
-  if (expanded.has(node.id)) { expanded.delete(node.id); } else { expanded.add(node.id); }
+  if (!node.childCount) { return; }
+  // 子が届いていなければ要求する。届いたらツリーを作り直す
+  if (expanded.has(node.id)) { expanded.delete(node.id); } else { expanded.add(node.id); requestNodes([node.id]); }
   renderTree();
   saveState();
 }
@@ -203,7 +290,7 @@ function toggle(node) {
 treeEl.addEventListener('keydown', (e) => {
   if (!root) { return; }
   if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) { copyText(current.label); e.preventDefault(); return; }
-  const vis = visibleNodes().map((v) => v.node);
+  const vis = rows.map((v) => v.node);
   const i = vis.indexOf(current);
   const isOpen = expanded.has(current.id);
   switch (e.key) {
@@ -212,12 +299,12 @@ treeEl.addEventListener('keydown', (e) => {
     case 'Home': select(vis[0]); break;
     case 'End': select(vis[vis.length - 1]); break;
     case 'ArrowRight':
-      if (current.children.length) {
-        if (!isOpen) { toggle(current); } else { select(current.children[0]); }
+      if (current.childCount) {
+        if (!isOpen) { toggle(current); } else if (current.children) { select(current.children[0]); }
       }
       break;
     case 'ArrowLeft':
-      if (current.children.length && isOpen) { toggle(current); } else if (current.parent) { select(current.parent); }
+      if (current.childCount && isOpen) { toggle(current); } else if (current.parent) { select(current.parent); }
       break;
     case 'Enter':
     case ' ':
@@ -263,22 +350,29 @@ function renderDetail() {
 
   // どのノードでも「自分のプロパティ + (画像) + 直下の子の一覧」を出す
   thumbObserver.disconnect();
+  moreObserver.disconnect();
   bodyEl.textContent = '';
-  if (node.note) {
+  const detail = node.detail;
+  const children = node.children;
+  if (!detail || !children) {
+    requestNodes([node.id]);   // 届いたら描き直す
+    return;
+  }
+  if (detail.note) {
     const p = document.createElement('p');
     p.className = 'note';
-    p.textContent = node.note;
+    p.textContent = detail.note;
     bodyEl.appendChild(p);
   }
-  bodyEl.append(heading(L10N.properties), node.fields.length ? renderProps(node.fields) : emptyNote(L10N.noFields));
+  bodyEl.append(heading(L10N.properties), detail.fields.length ? renderProps(detail.fields) : emptyNote(L10N.noFields));
 
   if (node.image) {
     bodyEl.append(heading(L10N.image), renderZoomBar(), renderPreview(node));
   }
 
-  if (node.children.length) {
+  if (children.length) {
     // 子がすべて画像ならサムネイル、それ以外は表で一覧にする
-    bodyEl.append(heading(L10N.children), node.children.every((c) => c.image) ? renderThumbs(node.children) : renderChildren(node.children));
+    bodyEl.append(heading(L10N.children), children.every((c) => c.image) ? renderThumbs(children) : renderChildren(children));
   }
 }
 
@@ -293,16 +387,6 @@ function emptyNote(text) {
   p.className = 'empty';
   p.textContent = text;
   return p;
-}
-
-// 子ノード一覧の「値」欄: そのノードが持つ文字列の値(TEXTの文字列 / XREFの参照先名)。無いものは空欄
-function summary(node) {
-  const field = (name) => (node.fields.find((f) => f[0] === name) || [])[1] || '';
-  switch (node.badge) {
-    case 'TEXT': return field('text');
-    case 'XREF': return field('name');
-    default: return '';
-  }
 }
 
 // 右ペインの一覧から子ノードへ移動する(ツリーも開いてフォーカスを移す)
@@ -399,12 +483,34 @@ function renderProps(fields) {
   return table;
 }
 
+/** 子の一覧は数万行になることがあるので、最後の行が見えたら続きを足す */
+const CHILD_ROWS = 300;
+/** 最後の行 → 続きを足す処理 @type {WeakMap<Element, () => void>} */
+const moreRows = new WeakMap();
+const moreObserver = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) { continue; }
+    moreObserver.unobserve(entry.target);
+    moreRows.get(entry.target)?.();
+  }
+}, { root: bodyEl, rootMargin: '400px' });
+
 function renderChildren(children) {
   const table = makeTable(L10N.children, [L10N.name, L10N.value, L10N.kind]);
-  children.forEach((c) => {
-    const value = summary(c);
-    addRow(table, [[c.label, 'name'], [value, 'value'], [c.badge, 'ftype']], { menu: 'child', id: c.id, name: c.label, value });
-  });
+  let shown = 0;
+  const more = () => {
+    for (const c of children.slice(shown, shown + CHILD_ROWS)) {
+      const value = c.value || '';
+      addRow(table, [[c.label, 'name'], [value, 'value'], [c.badge, 'ftype']], { menu: 'child', id: c.id, name: c.label, value });
+    }
+    shown = Math.min(children.length, shown + CHILD_ROWS);
+    if (shown < children.length) {
+      const lastRow = /** @type {Element} */ (table.rows[table.rows.length - 1]);
+      moreRows.set(lastRow, more);
+      moreObserver.observe(lastRow);
+    }
+  };
+  more();
   makeRoving(table, {
     onEnter: (row) => goTo(byId[Number(row.dataset.id)]),
     onCopy: (row) => copyText(row.dataset.value || ''),

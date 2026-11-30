@@ -158,6 +158,33 @@ function decodeFields(typeName: string, version: number, cursor: Cursor): Record
 	return fields;
 }
 
+/** FourCC を obj_type名にする。未知の種別は FourCC そのもの */
+export function typeNameOf(fourcc: string): string {
+	return FOURCC_TO_NAME.get(fourcc) ?? fourcc;
+}
+
+/** ノード1つのボディを読む(子は空)。offset はエラーメッセージに出すボディの位置 */
+export function decodeNode(fourcc: string, body: Uint8Array, offset: number): PakNode {
+	const size = body.length;
+	const typeName = FOURCC_TO_NAME.get(fourcc);
+	if (typeName === undefined) {
+		// 読み込み処理が存在しない未知の種別
+		return { type: fourcc, version: -1, fields: {}, size, unread: size, children: [] };
+	}
+	const cursor = new Cursor(body);
+	const version = detectVersion(typeName, cursor);
+	let fields: Record<string, FieldValue>;
+	try {
+		fields = decodeFields(typeName, version, cursor);
+	} catch (e) {
+		if (e instanceof RangeError) {
+			throw new PakParseError('Node body of {0} v{1} is too short at offset {2}.', typeName, version, offset);
+		}
+		throw e;
+	}
+	return { type: typeName, version, fields, size, unread: cursor.remaining(), children: [] };
+}
+
 function readNode(buf: Uint8Array, view: DataView, pos: number): [PakNode, number] {
 	if (pos + 8 > buf.length) {
 		throw new PakParseError('Unexpected end of file at offset {0}.', pos);
@@ -176,28 +203,8 @@ function readNode(buf: Uint8Array, view: DataView, pos: number): [PakNode, numbe
 	if (pos + size > buf.length) {
 		throw new PakParseError('Node body exceeds the end of file at offset {0}.', pos);
 	}
-	const body = buf.subarray(pos, pos + size);
+	const node = decodeNode(fourcc, buf.subarray(pos, pos + size), pos);
 	pos += size;
-
-	let node: PakNode;
-	const typeName = FOURCC_TO_NAME.get(fourcc);
-	if (typeName === undefined) {
-		// 読み込み処理が存在しない未知の種別
-		node = { type: fourcc, version: -1, fields: {}, size, unread: size, children: [] };
-	} else {
-		const cursor = new Cursor(body);
-		const version = detectVersion(typeName, cursor);
-		let fields: Record<string, FieldValue>;
-		try {
-			fields = decodeFields(typeName, version, cursor);
-		} catch (e) {
-			if (e instanceof RangeError) {
-				throw new PakParseError('Node body of {0} v{1} is too short at offset {2}.', typeName, version, pos - size);
-			}
-			throw e;
-		}
-		node = { type: typeName, version, fields, size, unread: cursor.remaining(), children: [] };
-	}
 
 	for (let i = 0; i < nchildren; i++) {
 		const [child, next] = readNode(buf, view, pos);
@@ -224,14 +231,4 @@ export function parsePak(data: Uint8Array): PakFile {
 export function decodeString(raw: Uint8Array): string {
 	const nul = raw.indexOf(0);
 	return new TextDecoder('utf-8').decode(nul < 0 ? raw : raw.subarray(0, nul));
-}
-
-/** ノードの名前(子の先頭が text ならその文字列)。名前を持たないノードは undefined */
-export function getName(node: PakNode): string | undefined {
-	const first = node.children[0];
-	if (first?.type !== 'text') {
-		return undefined;
-	}
-	const raw = first.fields.text;
-	return raw instanceof Uint8Array ? decodeString(raw) : undefined;
 }
